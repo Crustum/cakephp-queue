@@ -21,8 +21,8 @@ use Throwable;
  * message arguments. Sync dispatches arrive flagged from the pushed event
  * itself. The inbox drains on `data()` for long-lived workers.
  *
- * Cake-honest subset of the upstream inspector: only observed statuses
- * (`pushed`, `sync`, `completed`, `failed`, `rejected`, `invalid`) render.
+ * Only observed statuses
+ * (`pushed`, `sync`, `running`, `completed`, `failed`, `rejected`, `waiting`, `invalid`) render.
  * Attempt counters are omitted — processor events carry no attempt number.
  */
 class QueuePanel implements EventListenerInterface
@@ -123,6 +123,45 @@ class QueuePanel implements EventListenerInterface
         $count = count(static::$inbox);
 
         return $count === 0 ? '' : "{$count} jobs";
+    }
+
+    /**
+     * Builds queue rows for the DebugBar waterfall.
+     *
+     * Duck-typed timeline source: the toolbar picks it up with no core
+     * changes. One row per group at the earliest capture, spanning the
+     * recorded duration. Each job is one request row, so worker runs land
+     * on their own waterfall.
+     *
+     * @param array<string, mixed> $data Queue panel data.
+     * @param float $requestStart Request start as microtime(true).
+     * @return list<array{at: float, duration_ms: float, type: string, label: string, panel: string, source: array{file: string, line: int}|null, ref: mixed}>
+     */
+    public function timelineEvents(array $data, float $requestStart): array
+    {
+        $events = [];
+        foreach (array_values((array)($data['groups'] ?? [])) as $group) {
+            $group = (array)$group;
+            $started = (float)($group['started'] ?? 0);
+            if ($started <= 0) {
+                continue;
+            }
+
+            $label = trim(($group['label'] ?? 'Job') . ' (' . ($group['status_label'] ?? '') . ')');
+            $callsite = (array)($group['callsite'] ?? []);
+            $file = (string)($callsite['file'] ?? '');
+            $events[] = [
+                'at' => max(0.0, ($started - $requestStart) * 1000),
+                'duration_ms' => max(0.0, (float)($group['duration_ms'] ?? 0)),
+                'type' => 'queue',
+                'label' => mb_strimwidth($label, 0, 120, '…'),
+                'panel' => 'queue',
+                'source' => $file !== '' ? ['file' => $file, 'line' => (int)($callsite['line'] ?? 0)] : null,
+                'ref' => $group['group_id'] ?? null,
+            ];
+        }
+
+        return $events;
     }
 
     /**
@@ -603,6 +642,13 @@ class QueuePanel implements EventListenerInterface
         $groups = [];
         foreach (array_values($buckets) as $index => $bucket) {
             $first = (array)$bucket[0];
+            $started = null;
+            foreach ($bucket as $record) {
+                $stamp = (float)($record['started'] ?? 0);
+                if ($stamp > 0 && ($started === null || $stamp < $started)) {
+                    $started = $stamp;
+                }
+            }
             $status = (string)($first['status'] ?? 'pushed');
             $statusLabel = match ($status) {
                 'pushed' => 'Pushed',
@@ -633,6 +679,7 @@ class QueuePanel implements EventListenerInterface
                 'label' => static::short($job),
                 'status' => $status,
                 'status_label' => $statusLabel,
+                'started' => $started,
                 'kind' => (string)($first['kind'] ?? 'push'),
                 'connection' => (string)($first['connection'] ?? ''),
                 'queue' => (string)($first['queue'] ?? ''),
