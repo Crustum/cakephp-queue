@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Crustum\Queue\Event;
 
+use Cake\Event\EventInterface;
+
 /**
  * Default emitter: Crustum/Queue.Job.pending|pushed via EventDispatcher.
  */
@@ -21,8 +23,22 @@ class DefaultJobDispatchEmitter implements JobDispatchEmitterInterface
      */
     public function emitPending(string $jobClass, array $data, array $config): void
     {
+        $this->emitPendingEvent($jobClass, $data, $config);
+    }
+
+    /**
+     * Emit pending and return the dispatched event.
+     *
+     * @param class-string $jobClass Job class
+     * @param array<string, mixed> $data Job data
+     * @param array<string, mixed> $config Queue configuration
+     * @return \Cake\Event\EventInterface<\Crustum\Queue\Event\JobPendingEvent> The dispatched pending event
+     */
+    public function emitPendingEvent(string $jobClass, array $data, array $config): EventInterface
+    {
         $payload = $this->buildPayload($jobClass, $data, $config);
-        $this->dispatcher()->dispatchJobPending(
+
+        return $this->dispatcher()->dispatchJobPending(
             $config['config'] ?? 'default',
             $config['queue'] ?? $config['config'] ?? 'default',
             $payload,

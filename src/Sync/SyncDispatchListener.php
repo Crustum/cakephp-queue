@@ -7,10 +7,14 @@ use Cake\Event\EventListenerInterface;
 use Crustum\Queue\Event\JobPendingEvent;
 
 /**
- * Decides sync eligibility on Crustum/Queue.Job.pending and signals the trait.
- *
- * Does not execute the job — only throws SyncDispatchHandledException so
- * DispatchableTrait can emit pushed then call SyncJobRunner.
+ * Records the sync decision on Crustum/Queue.Job.pending in both
+ * outcomes, overwriting any earlier `sync` data; the trait acts on
+ * it after the pending dispatch completes, so every pending
+ * listener runs, including those after this one (priority 999).
+ * `stopPropagation()` before this listener runs opts out of sync (no
+ * decision recorded; the job queues async); a stop afterwards does
+ * not undo the recorded decision. A throwing `suppressSync()`
+ * propagates to the caller.
  */
 class SyncDispatchListener implements EventListenerInterface
 {
@@ -28,9 +32,10 @@ class SyncDispatchListener implements EventListenerInterface
     }
 
     /**
+     * Record the resolved sync decision on the event.
+     *
      * @param \Crustum\Queue\Event\JobPendingEvent $event Pending event
      * @return void
-     * @throws \Crustum\Queue\Sync\SyncDispatchHandledException When sync should run
      */
     public function onJobPending(JobPendingEvent $event): void
     {
@@ -48,16 +53,10 @@ class SyncDispatchListener implements EventListenerInterface
 
         $config = $event->getOptions();
         $resolution = SyncModeResolver::resolve($jobClass, $data, $config);
-        if ($resolution['sync'] !== true) {
-            return;
-        }
-
-        $event->setData('sync', true);
+        $event->setData('sync', $resolution['sync']);
         $event->setResult([
-            'sync' => true,
+            'sync' => $resolution['sync'],
             'resolution' => $resolution,
         ]);
-
-        throw new SyncDispatchHandledException($jobClass, $data, $config, $resolution);
     }
 }
