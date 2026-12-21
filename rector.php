@@ -6,13 +6,17 @@ use Rector\CodeQuality\Rector\Isset_\IssetOnPropertyObjectToPropertyExistsRector
 use Rector\Config\RectorConfig;
 use Rector\DeadCode\Rector\For_\RemoveDeadIfForeachForRector;
 use Rector\DeadCode\Rector\For_\RemoveDeadLoopRector;
+use Rector\DeadCode\Rector\ClassMethod\RemoveEmptyClassMethodRector;
 use Rector\DeadCode\Rector\ClassMethod\RemoveMixedDocblockOverruledByNativeTypeRector;
 use Rector\DeadCode\Rector\ClassMethod\RemoveReturnTagIncompatibleWithNativeTypeRector;
+use Rector\DeadCode\Rector\ClassMethod\RemoveUnusedPrivateMethodParameterRector;
+use Rector\DeadCode\Rector\ClassMethod\RemoveUnusedPrivateMethodRector;
 use Rector\DeadCode\Rector\ClassMethod\RemoveUselessParamTagRector;
 use Rector\DeadCode\Rector\ClassMethod\RemoveUselessReturnTagRector;
 use Rector\DeadCode\Rector\ClassMethod\RemoveUselessUnionReturnDocblockRector;
 use Rector\DeadCode\Rector\Property\RemoveUselessVarTagRector;
 use Rector\Php70\Rector\StmtsAwareInterface\IfIssetToCoalescingRector;
+use Rector\Php81\Rector\Array_\ArrayToFirstClassCallableRector;
 use Rector\Php80\Rector\Class_\ClassPropertyAssignToConstructorPromotionRector;
 use Rector\Php81\Rector\Property\ReadOnlyPropertyRector;
 use Rector\TypeDeclaration\Rector\ClassMethod\ReturnNeverTypeRector;
@@ -46,12 +50,31 @@ return RectorConfig::configure()
         SafeDeclareStrictTypesRector::class,
         IssetOnPropertyObjectToPropertyExistsRector::class,
         IfIssetToCoalescingRector::class,
+        // ArrayFormProcessorListener and SyncDispatchTest pin Cake's
+        // array-callable handler form; converting it to a first-class
+        // callable would hide the regression.
+        ArrayToFirstClassCallableRector::class => [
+            __DIR__ . '/tests/TestCase/Sync/ArrayFormProcessorListener.php',
+            __DIR__ . '/tests/TestCase/Sync/SyncDispatchTest.php',
+        ],
+        // PrivateMethodJob's private execute() is never called directly:
+        // it exists so string targets naming it are non-executable.
+        RemoveUnusedPrivateMethodRector::class => [
+            __DIR__ . '/tests/TestCase/Bus/Fixtures/PrivateMethodJob.php',
+        ],
+        RemoveUnusedPrivateMethodParameterRector::class => [
+            __DIR__ . '/tests/TestCase/Bus/Fixtures/PrivateMethodJob.php',
+        ],
+        // SyncDispatchTest listener doubles reference empty record()
+        // methods by string name from implementedEvents().
+        RemoveEmptyClassMethodRector::class => [
+            __DIR__ . '/tests/TestCase/Sync/SyncDispatchTest.php',
+        ],
     ])
     ->withPreparedSets(
         deadCode: true,
         codeQuality: true,
         codingStyle: true,
         typeDeclarations: true,
-        earlyReturn: true,
     )
-    ->withPhpSets(php81: true);
+    ->withPhpSets(php83: true);
