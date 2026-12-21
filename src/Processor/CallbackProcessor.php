@@ -4,8 +4,8 @@ declare(strict_types=1);
 namespace Crustum\Queue\Processor;
 
 use Cake\Core\ContainerInterface;
+use Cake\Event\EventDispatcherTrait;
 use Cake\Queue\Job\Message;
-use Cake\Queue\Queue\Processor as BaseProcessor;
 use Closure;
 use Crustum\Queue\Contract\CallbackSerializerInterface;
 use Crustum\Queue\Contract\HasCallbackSerializer;
@@ -14,24 +14,33 @@ use Interop\Queue\Context;
 use Interop\Queue\Message as QueueMessage;
 use Interop\Queue\Processor as InteropProcessor;
 use Override;
+use Psr\Log\LoggerInterface;
+use Psr\Log\LogLevel;
+use Psr\Log\NullLogger;
 use Throwable;
 
 /**
  * Generic Callback-style queue processor.
  *
- * Rewrite of `Cake\Queue\Queue\Processor` event flow (`seen/start/success/
- * reject/failure/exception/invalid`) with two deliberate differences:
+ * Direct `Interop\Queue\Processor` implementation with the legacy
+ * processor event flow (`seen/start/success/reject/failure/exception/
+ * invalid`) and two deliberate differences. A `seen` listener may
+ * rewrite the raw payload; the parsed body is refreshed before
+ * target resolution, like the vendor flow. On the consume bus it runs
+ * behind `ProcessorAdapterMiddleware` as the configured custom processor:
  *
  * - Poison messages REJECT instead of killing the worker: the
  *   `getTarget()`/resolution guard is widened from `RuntimeException|Error`
- *   to `Throwable` (League Container throws `NotFoundException`, neither of
- *   the base catches).
+ *   to `Throwable` (League Container throws `NotFoundException`, which
+ *   neither legacy catch handled).
  * - Callback return semantics: the job's return value is data, not a
- *   protocol signal. Any return other than an explicit `REJECT` (or an
- *   explicit requeue `Result`) is success — the message is ACKed and a
- *   `success` event fires. Only a `Throwable` fails the message (requeue +
- *   `exception` event). Upstream jobs return response objects; requiring an
- *   `ACK` string would misclassify every success as a failure.
+ *   protocol signal. Any return other than an explicit `REJECT` (string
+ *   or `Result`) or an explicit requeue `Result` is success: the message
+ *   is ACKed and a `success` event fires. Only a `Throwable` fails the
+ *   message (requeue + `exception` event). Many jobs return response
+ *   objects; requiring an `ACK` string would misclassify every success
+ *   as a failure. A bare `REQUEUE` string ACKs as success here
+ *   (diverges from the vendor handler).
  *
  * The processor references no job-layer types. Completion callbacks travel
  * in the payload (`then` / `catch` packed-callback lists, see
@@ -41,13 +50,53 @@ use Throwable;
  * runs, throws on failure.
  *
  * Middleware runs at the inner-execution point via `RunsMiddlewareTrait`,
- * like every other processor. Callback packing needs
- * `laravel/serializable-closure` (suggested, not required): without it,
+ * like every other processor. Callback packing needs a
+ * serializable-closure package (suggested, not required): without it,
  * packing throws and unpacking skips.
  */
-class CallbackProcessor extends BaseProcessor
+class CallbackProcessor implements InteropProcessor
 {
+    use EventDispatcherTrait;
     use RunsMiddlewareTrait;
+
+    protected ?LoggerInterface $logger = null;
+
+    protected ?ContainerInterface $container = null;
+
+    /**
+     * @param \Psr\Log\LoggerInterface|null $logger Logger instance
+     * @param \Cake\Core\ContainerInterface|null $container DI container instance
+     */
+    public function __construct(?LoggerInterface $logger = null, ?ContainerInterface $container = null)
+    {
+        $this->logger = $logger ?: new NullLogger();
+        $this->container = $container;
+    }
+
+    /**
+     * Logger for the debug trail, defaulting to a `NullLogger`.
+     *
+     * @return \Psr\Log\LoggerInterface Logger instance
+     */
+    protected function logger(): LoggerInterface
+    {
+        return $this->logger ?? new NullLogger();
+    }
+
+    /**
+     * Log at a level without ever letting the logger escape.
+     *
+     * @param string $level Log level
+     * @param string $message Log message
+     * @return void
+     */
+    protected function logSafely(string $level, string $message): void
+    {
+        try {
+            $this->logger()->log($level, $message);
+        } catch (Throwable) {
+        }
+    }
 
     /**
      * The method processes messages.
@@ -61,26 +110,29 @@ class CallbackProcessor extends BaseProcessor
     {
         $jobMessage = new Message($message, $context, $this->container);
 
+        $this->dispatchEvent('Processor.message.seen', ['queueMessage' => $message]);
+        $jobMessage->refreshParsedBody();
+
         try {
             $target = $jobMessage->getTarget();
             $jobClass = $target[0];
-        } catch (Throwable $throwable) {
-            $this->dispatchEvent('Processor.message.seen', ['queueMessage' => $message]);
-            $this->logger->debug('Invalid callable for message. Rejecting message from queue.');
+        } catch (Throwable) {
+            $this->logSafely(LogLevel::DEBUG, 'Invalid callable for message. Rejecting message from queue.');
             $this->dispatchEvent('Processor.message.invalid', ['message' => $jobMessage]);
 
             return InteropProcessor::REJECT;
         }
-
-        $this->dispatchEvent('Processor.message.seen', ['queueMessage' => $message]);
 
         try {
             $job = $this->resolveJob($jobClass);
             $target = [$job, $target[1]];
             assert(is_callable($target));
             $callable = Closure::fromCallable($target);
-        } catch (Throwable $throwable) {
-            $this->logger->error(sprintf('Unable to build job [%s]. Rejecting message from queue.', $jobClass));
+        } catch (Throwable) {
+            $this->logSafely(
+                LogLevel::ERROR,
+                sprintf('Unable to build job [%s]. Rejecting message from queue.', $jobClass),
+            );
             $this->dispatchEvent('Processor.message.invalid', ['message' => $jobMessage]);
 
             return InteropProcessor::REJECT;
@@ -96,11 +148,14 @@ class CallbackProcessor extends BaseProcessor
                 static fn(): mixed => $callable($jobMessage),
             );
         } catch (Throwable $throwable) {
-            $message->setProperty('jobException', $throwable);
+            try {
+                $message->setProperty('jobException', $throwable);
+            } catch (Throwable) {
+            }
 
             $this->failJob($job, $jobMessage, $throwable);
 
-            $this->logger->debug(sprintf('Message encountered exception: %s', $throwable->getMessage()));
+            $this->logSafely(LogLevel::DEBUG, sprintf('Message encountered exception: %s', $throwable->getMessage()));
             $this->dispatchEvent('Processor.message.exception', [
                 'message' => $jobMessage,
                 'exception' => $throwable,
@@ -110,8 +165,11 @@ class CallbackProcessor extends BaseProcessor
             return Result::requeue('Exception occurred while processing message');
         }
 
-        if ($response === InteropProcessor::REJECT) {
-            $this->logger->debug('Message processed with rejection');
+        if (
+            $response === InteropProcessor::REJECT
+            || ($response instanceof Result && $response->getStatus() === InteropProcessor::REJECT)
+        ) {
+            $this->logSafely(LogLevel::DEBUG, 'Message processed with rejection');
             $this->dispatchEvent('Processor.message.reject', [
                 'message' => $jobMessage,
                 'duration' => (int)((microtime(true) * 1000) - $startTime),
@@ -121,7 +179,7 @@ class CallbackProcessor extends BaseProcessor
         }
 
         if ($response instanceof Result && $response->getStatus() === InteropProcessor::REQUEUE) {
-            $this->logger->debug('Message processed with failure, requeuing');
+            $this->logSafely(LogLevel::DEBUG, 'Message processed with failure, requeuing');
             $this->dispatchEvent('Processor.message.failure', [
                 'message' => $jobMessage,
                 'duration' => (int)((microtime(true) * 1000) - $startTime),
@@ -132,7 +190,7 @@ class CallbackProcessor extends BaseProcessor
 
         $this->succeedJob($job, $jobMessage, $response);
 
-        $this->logger->debug('Message processed successfully');
+        $this->logSafely(LogLevel::DEBUG, 'Message processed successfully');
         $this->dispatchEvent('Processor.message.success', [
             'message' => $jobMessage,
             'duration' => (int)((microtime(true) * 1000) - $startTime),
@@ -167,7 +225,7 @@ class CallbackProcessor extends BaseProcessor
      * Handle a successfully executed job: run payload "then" callbacks.
      *
      * The callback response prefers a `getResponse()` accessor when the job
-     * provides one (duck-typed), otherwise the raw handler return value —
+     * provides one (duck-typed), otherwise the raw handler return value:
      * except protocol signals (`ACK`/`REJECT` strings, `Result` objects),
      * which carry no data and resolve to `null`.
      *
@@ -204,7 +262,7 @@ class CallbackProcessor extends BaseProcessor
             try {
                 $callback($response);
             } catch (Throwable $throwable) {
-                $this->logger->error(sprintf(
+                $this->logSafely(LogLevel::ERROR, sprintf(
                     'Job "then" callback failed: %s',
                     $throwable->getMessage(),
                 ));
@@ -236,7 +294,7 @@ class CallbackProcessor extends BaseProcessor
             try {
                 $job->failed($throwable, $data);
             } catch (Throwable $hookThrowable) {
-                $this->logger->error(sprintf(
+                $this->logSafely(LogLevel::ERROR, sprintf(
                     'Job "failed" hook failed: %s',
                     $hookThrowable->getMessage(),
                 ));
@@ -249,7 +307,7 @@ class CallbackProcessor extends BaseProcessor
             try {
                 $callback($throwable);
             } catch (Throwable $callbackThrowable) {
-                $this->logger->error(sprintf(
+                $this->logSafely(LogLevel::ERROR, sprintf(
                     'Job "catch" callback failed: %s',
                     $callbackThrowable->getMessage(),
                 ));
@@ -260,12 +318,27 @@ class CallbackProcessor extends BaseProcessor
     /**
      * Pick the callback serializer for the job.
      *
-     * @param object $job Job instance (already resolved — zero extra constructions)
+     * Throwing getter is logged and degraded to the default (null).
+     *
+     * @param object $job Job instance (already resolved, zero extra constructions)
      * @return \Crustum\Queue\Contract\CallbackSerializerInterface|null Null uses the default
      */
     protected function callbackSerializer(object $job): ?CallbackSerializerInterface
     {
-        return $job instanceof HasCallbackSerializer ? $job::callbackSerializer() : null;
+        if (!$job instanceof HasCallbackSerializer) {
+            return null;
+        }
+
+        try {
+            return $job::callbackSerializer();
+        } catch (Throwable $throwable) {
+            $this->logSafely(LogLevel::ERROR, sprintf(
+                'Job callback serializer selection failed: %s',
+                $throwable->getMessage(),
+            ));
+
+            return null;
+        }
     }
 
     /**
@@ -294,6 +367,24 @@ class CallbackProcessor extends BaseProcessor
             return [];
         }
 
-        return QueuedCallback::unpackList($data[$key] ?? null, $serializer);
+        $packed = $data[$key] ?? null;
+        if (!is_array($packed)) {
+            return [];
+        }
+
+        $callbacks = [];
+        foreach ($packed as $item) {
+            try {
+                $callback = QueuedCallback::unpack($item, $serializer);
+            } catch (Throwable) {
+                continue;
+            }
+
+            if ($callback !== null) {
+                $callbacks[] = $callback;
+            }
+        }
+
+        return $callbacks;
     }
 }
