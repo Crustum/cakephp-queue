@@ -6,8 +6,7 @@ namespace Crustum\Queue\Limiter;
 /**
  * Global Limit
  *
- * Class-wide limit without a signature key (port of
- * `Illuminate\Cache\RateLimiting\GlobalLimit`).
+ * Class-wide limit without a signature key.
  */
 class GlobalLimit extends Limit
 {

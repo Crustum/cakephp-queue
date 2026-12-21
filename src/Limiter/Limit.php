@@ -8,9 +8,7 @@ use Closure;
 /**
  * Limit
  *
- * Rate limit definition (port of `Illuminate\Cache\RateLimiting\Limit`,
- * Cake naming applied). Consumed by named limiter resolvers and the
- * `RateLimited` job middleware.
+ * Rate limit definition consumed by named limiter resolvers and the `RateLimited` job middleware.
  */
 class Limit
 {

@@ -12,8 +12,7 @@ use DateTimeInterface;
 /**
  * Rate Limiter
  *
- * Attempt counter with decay windows over Cake Cache (port of
- * `Illuminate\Cache\RateLimiter`, Cake naming applied).
+ * Attempt counter with decay windows over Cake Cache.
  *
  * Backend requirement: atomic `increment` — Redis, Memcached or APCu.
  * The File engine is read-modify-write and local-dev only (same rule as
@@ -57,6 +56,10 @@ class RateLimiter
     /**
      * Get a named limiter resolver (duplicate limit keys get fallback keys).
      *
+     * Limits are cloned before key mutation so shared instances cannot
+     * share a key; keys colliding with a generated fallback or an
+     * explicit key are suffixed until distinct.
+     *
      * @param string $name Limiter name
      * @return \Closure|null
      */
@@ -73,6 +76,11 @@ class RateLimiter
                 return $result;
             }
 
+            $result = array_map(
+                static fn(mixed $limit): mixed => $limit instanceof Limit ? clone $limit : $limit,
+                $result,
+            );
+
             $counts = [];
             foreach ($result as $limit) {
                 if ($limit instanceof Limit) {
@@ -81,10 +89,37 @@ class RateLimiter
                 }
             }
 
+            $seen = [];
             foreach ($result as $limit) {
-                if ($limit instanceof Limit && ($counts[(string)$limit->getKey()] ?? 0) > 1) {
-                    $limit->setKey($limit->getFallbackKey());
+                if (!$limit instanceof Limit) {
+                    continue;
                 }
+
+                $key = (string)$limit->getKey();
+                if (($counts[$key] ?? 0) > 1) {
+                    $seen[$key] = ($seen[$key] ?? 0) + 1;
+                    $fallback = $limit->getFallbackKey();
+                    $limit->setKey($seen[$key] === 1 ? $fallback : $fallback . ':' . $seen[$key]);
+                }
+            }
+
+            $finalSeen = [];
+            foreach ($result as $limit) {
+                if (!$limit instanceof Limit) {
+                    continue;
+                }
+
+                $key = (string)$limit->getKey();
+                $candidate = $key;
+                $occurrence = 1;
+                while (isset($finalSeen[$candidate])) {
+                    $occurrence++;
+                    $candidate = $key . ':' . $occurrence;
+                }
+                if ($candidate !== $key) {
+                    $limit->setKey($candidate);
+                }
+                $finalSeen[$candidate] = true;
             }
 
             return $result;
@@ -167,6 +202,10 @@ class RateLimiter
     /**
      * Increment the counter for the key by the given amount.
      *
+     * An expired window timer still present in cache (cache
+     * duration longer than the decay) is refreshed, so fresh hits
+     * start a new window instead of inheriting the stale expiry.
+     *
      * @param string $key Counter key
      * @param \DateTimeInterface|\DateInterval|int $decaySeconds Window length
      * @param int $amount Increment step (negative decrements)
@@ -180,7 +219,13 @@ class RateLimiter
         $cleaned = $this->cleanKey($key);
         $decay = Time::secondsUntil($decaySeconds);
 
-        Cache::add($cleaned . ':timer', Time::availableAt($decay), $this->cacheConfig);
+        $timerKey = $cleaned . ':timer';
+        if (!Cache::add($timerKey, Time::availableAt($decay), $this->cacheConfig)) {
+            $resetAt = Cache::read($timerKey, $this->cacheConfig);
+            if (!is_numeric($resetAt) || (int)$resetAt <= Time::now()) {
+                Cache::write($timerKey, Time::availableAt($decay), $this->cacheConfig);
+            }
+        }
         $added = Cache::add($cleaned, 0, $this->cacheConfig);
 
         $hits = (int)Cache::increment($cleaned, $amount, $this->cacheConfig);

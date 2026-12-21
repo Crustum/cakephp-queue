@@ -8,9 +8,9 @@ use Cake\Queue\Job\Message;
 /**
  * Middleware Interface
  *
- * Per-job execution middleware (Laravel `Illuminate\Queue\Middleware\*` port).
- * The pipeline is an onion: call `$next($job, $message)` to run the rest of
- * the chain, or return without calling it to short-circuit (skip-and-ACK).
+ * Per-job execution middleware. The pipeline is an onion: call
+ * `$next($job, $message)` to run the rest of the chain, or return
+ * without calling it to short-circuit (skip-and-ACK).
  */
 interface MiddlewareInterface
 {

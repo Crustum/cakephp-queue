@@ -10,8 +10,7 @@ use DateTimeInterface;
 /**
  * Concurrency Limiter Builder
  *
- * Fluent factory for `ConcurrencyLimiter` (port of
- * `Illuminate\Cache\Limiters\ConcurrencyLimiterBuilder`).
+ * Fluent factory for `ConcurrencyLimiter`.
  */
 class ConcurrencyLimiterBuilder
 {

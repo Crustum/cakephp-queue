@@ -10,17 +10,16 @@ use Closure;
 /**
  * Concurrency Limiter
  *
- * Slot-based concurrency cap over Cake Lock (port of
- * `Illuminate\Cache\Limiters\ConcurrencyLimiter`).
+ * Slot-based concurrency cap over Cake Lock.
  *
- * Up to `$maxLocks` holders may own a slot (`$name.$i`) at once; slots carry
+ * Up to `$maxLocks` holders may own a slot (`$name:$i`) at once; slots carry
  * the `$releaseAfter` TTL so crashed holders stop blocking after expiry.
  */
 class ConcurrencyLimiter
 {
     /**
      * @param string $lockConfig Cake lock config name
-     * @param string $name Limiter name (slots are `$name.$i`)
+     * @param string $name Limiter name (slots are `$name:$i`)
      * @param int $maxLocks Maximum concurrent slot holders
      * @param int $releaseAfter Slot TTL in seconds
      */
@@ -75,7 +74,7 @@ class ConcurrencyLimiter
     protected function acquireSlot(): ?AcquiredLock
     {
         for ($i = 1; $i <= $this->maxLocks; $i++) {
-            $lock = Lock::acquire($this->name . $i, $this->releaseAfter, $this->lockConfig);
+            $lock = Lock::acquire($this->name . ':' . $i, $this->releaseAfter, $this->lockConfig);
             if ($lock instanceof AcquiredLock) {
                 return $lock;
             }

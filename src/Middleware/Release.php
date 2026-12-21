@@ -10,11 +10,10 @@ use Crustum\Queue\Contract\MiddlewareInterface;
 /**
  * Release Middleware
  *
- * Conditional deferral (port of `Illuminate\Queue\Middleware\Release`): when
- * the condition matches, re-push a delayed copy and `ACK` the current one
- * without calling `$next`.
+ * Conditional deferral: when the condition matches, re-push a
+ * delayed copy and `ACK` the current one without calling `$next`.
  *
- * Sync-unsafe: release in sync mode throws (see `ReleasesJobsTrait`).
+ * In sync mode, release throws (see `ReleasesJobsTrait`).
  */
 class Release implements MiddlewareInterface
 {

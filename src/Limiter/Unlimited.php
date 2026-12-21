@@ -6,8 +6,7 @@ namespace Crustum\Queue\Limiter;
 /**
  * Unlimited
  *
- * Pass-through limit (port of `Illuminate\Cache\RateLimiting\Unlimited`).
- * Jobs guarded by it always run.
+ * Pass-through limit. Jobs guarded by it always run.
  */
 class Unlimited extends GlobalLimit
 {

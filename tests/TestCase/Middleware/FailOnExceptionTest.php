@@ -8,9 +8,13 @@ use Cake\Queue\Job\Message;
 use Cake\TestSuite\TestCase;
 use Crustum\Queue\Middleware\FailOnException;
 use Crustum\Queue\MiddlewareRunner;
+use Crustum\Queue\Test\TestCase\Bus\Fixtures\ThrowingMaxAttemptsMessage;
 use Crustum\Queue\Test\TestCase\Job\ExampleFailingJob;
+use Enqueue\Null\NullContext;
+use Enqueue\Null\NullMessage;
 use Interop\Queue\Processor;
 use InvalidArgumentException;
+use LogicException;
 use RuntimeException;
 
 /**
@@ -97,5 +101,88 @@ class FailOnExceptionTest extends TestCase
 
         $this->assertSame(Processor::ACK, $result);
         $this->assertSame([], $seen);
+    }
+
+    /**
+     * A throwing callback cannot mask the job exception: the
+     * original throwable propagates instead of the callback
+     * throwable, and no fail-fast mark is applied.
+     *
+     * @return void
+     */
+    public function testThrowingCallbackRethrowsOriginalWithoutMark(): void
+    {
+        $message = $this->buildMiddlewareMessage(ExampleFailingJob::class, ['id' => 4]);
+        $middleware = new FailOnException(
+            static fn(): bool => throw new LogicException('callback down'),
+        );
+
+        try {
+            MiddlewareRunner::run(
+                new ExampleFailingJob(),
+                $message,
+                static function (): string {
+                    throw new RuntimeException('fatal');
+                },
+                [$middleware],
+            );
+            $this->fail('Expected RuntimeException.');
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('fatal', $runtimeException->getMessage());
+        }
+
+        $this->assertNull(
+            $message->getOriginalMessage()->getProperty(LimitAttemptsExtension::ATTEMPTS_PROPERTY),
+        );
+    }
+
+    /**
+     * A failing fail-fast mark cannot mask the job exception: the
+     * original throwable propagates instead of the mark throwable.
+     *
+     * @return void
+     */
+    public function testThrowingMarkRethrowsOriginal(): void
+    {
+        $transport = new NullMessage((string)json_encode([
+            'class' => [ExampleFailingJob::class, 'execute'],
+            'args' => [['id' => 5]],
+            'data' => ['id' => 5],
+            'requeueOptions' => ['config' => 'default', 'queue' => 'default', 'priority' => null],
+        ]));
+        $message = new ThrowingMaxAttemptsMessage($transport, new NullContext());
+        $middleware = new FailOnException([RuntimeException::class]);
+
+        try {
+            MiddlewareRunner::run(
+                new ExampleFailingJob(),
+                $message,
+                static function (): string {
+                    throw new RuntimeException('fatal');
+                },
+                [$middleware],
+            );
+            $this->fail('Expected RuntimeException.');
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('fatal', $runtimeException->getMessage());
+        }
+    }
+
+    /**
+     * Invalid exception lists are rejected at construction instead
+     * of silently never matching.
+     *
+     * @return void
+     */
+    public function testInvalidExceptionListsThrowAtConstruction(): void
+    {
+        foreach ([[123], ['Missing\Clazz'], []] as $list) {
+            try {
+                new FailOnException($list);
+                $this->fail('Expected InvalidArgumentException for list: ' . json_encode($list));
+            } catch (InvalidArgumentException $invalid) {
+                $this->assertStringContainsString('FailOnException exception list', $invalid->getMessage());
+            }
+        }
     }
 }
