@@ -3,13 +3,15 @@ declare(strict_types=1);
 
 namespace Crustum\Queue\Job;
 
+use Cake\Event\EventInterface;
 use Cake\I18n\DateTime;
 use Cake\Queue\Dto\DtoManager;
 use Cake\Queue\QueueManager;
 use Crustum\Queue\Event\JobDataMutators;
 use Crustum\Queue\Event\JobDispatchEmitters;
-use Crustum\Queue\Sync\SyncDispatchHandledException;
+use Crustum\Queue\QueuePlugin;
 use Crustum\Queue\Sync\SyncJobRunner;
+use Crustum\Queue\Sync\SyncModeResolver;
 
 /**
  * Trait DispatchableTrait
@@ -25,6 +27,22 @@ trait DispatchableTrait
      * When sync mode handles the dispatch, emits pushed (with sync => true) then
      * runs SyncJobRunner in-process and skips QueueManager::push.
      *
+     * The trait's `$data` snapshot is authoritative in both modes:
+     * pending payload mutations do not change what sync executes or
+     * async queues. The recorded pending decision must also agree
+     * with resolving this snapshot, so pending listeners mutating
+     * the event payload, options, or `sync` flag cannot change
+     * eligibility, while a plain `stopPropagation()` before the
+     * decision listener records nothing and opts out. A `sync`
+     * override is ignored: the trait owns that flag and sets it
+     * only for the sync pushed event. A non-unique self-dispatch
+     * from `execute()` recurses immediately in sync mode, and a
+     * throwing `pushed` listener prevents sync execution
+     * (releasing any unique claim) whereas async the job is
+     * already queued. The sync listener is attached lazily here,
+     * so runtime-enabled sync takes effect; resolution stays per
+     * dispatch.
+     *
      * DTO/command objects are serialized at entry (never mutated); the envelope
      * (tags, _uniqueId) travels in $config['metadata'], never inside $data.
      *
@@ -35,12 +53,15 @@ trait DispatchableTrait
     public static function dispatch(array|object $data = [], array $overrides = []): void
     {
         $config = array_merge(static::resolveQueueConfig(), $overrides);
+        unset($config['sync']);
 
         $dtoClass = is_object($data) ? $data::class : null;
         if (is_object($data)) {
             $data = DtoManager::serialize($data);
-        } elseif (!empty($config['dtoClass'])) {
-            $dtoClass = is_string($config['dtoClass']) ? $config['dtoClass'] : null;
+        } elseif (array_key_exists('dtoClass', $config)) {
+            $dtoClass = is_string($config['dtoClass']) && !empty($config['dtoClass'])
+                ? $config['dtoClass']
+                : null;
             unset($config['dtoClass']);
             if ($dtoClass !== null) {
                 $config['dtoClass'] = $dtoClass;
@@ -65,6 +86,10 @@ trait DispatchableTrait
             [static::class],
         );
         $metadata['_uniqueId'] ??= DateTime::now()->getTimestamp() . '-' . uniqid();
+        $metadata['_dispatchedAt'] ??= DateTime::now()->getTimestamp();
+        if (is_numeric($config['timeout'] ?? null)) {
+            $metadata['timeout'] = (int)$config['timeout'];
+        }
         $config['metadata'] = $metadata;
 
         if ($dtoClass !== null) {
@@ -73,16 +98,36 @@ trait DispatchableTrait
 
         $data = JobDataMutators::prepare(static::class, $data, $config);
 
-        try {
-            static::emitJobPendingEvent($data, $config);
-            QueueManager::push(static::class, $data, $config);
+        if (SyncModeResolver::isGlobalSyncEnabled()) {
+            QueuePlugin::registerSyncListener();
+        }
+
+        $pendingEvent = static::emitJobPendingEvent($data, $config);
+        $recordedSync = false;
+        if ($pendingEvent instanceof EventInterface) {
+            $recordedResult = $pendingEvent->getResult();
+            $recordedSync = $pendingEvent->getData('sync') === true
+                || (is_array($recordedResult) && ($recordedResult['sync'] ?? null) === true);
+        }
+        if ($recordedSync && SyncModeResolver::resolve(static::class, $data, $config)['sync'] === true) {
+            $syncConfig = $config;
+            $syncConfig['sync'] = true;
+            SyncJobRunner::run(
+                static::class,
+                $data,
+                $syncConfig,
+                null,
+                static function () use ($data, $syncConfig): void {
+                    static::emitJobPushedEvent($data, $syncConfig);
+                },
+            );
+
+            return;
+        }
+
+        $result = QueueManager::push(static::class, $data, $config);
+        if (!$result->isSkipped()) {
             static::emitJobPushedEvent($data, $config);
-        } catch (SyncDispatchHandledException $syncDispatchHandledException) {
-            $data = $syncDispatchHandledException->data;
-            $config = $syncDispatchHandledException->config;
-            $config['sync'] = true;
-            static::emitJobPushedEvent($data, $config);
-            SyncJobRunner::run(static::class, $data, $config);
         }
     }
 
@@ -126,11 +171,11 @@ trait DispatchableTrait
      *
      * @param array<string, mixed> $data Job data
      * @param array<string, mixed> $config Queue configuration
-     * @return void
+     * @return \Cake\Event\EventInterface<\Crustum\Queue\Event\JobPendingEvent>|null The dispatched pending event
      */
-    protected static function emitJobPendingEvent(array $data, array $config): void
+    protected static function emitJobPendingEvent(array $data, array $config): ?EventInterface
     {
-        JobDispatchEmitters::emitPending(static::class, $data, $config);
+        return JobDispatchEmitters::emitPending(static::class, $data, $config);
     }
 
     /**
