@@ -4,16 +4,20 @@ declare(strict_types=1);
 namespace Crustum\Queue\Test\TestCase\Middleware;
 
 use Cake\Cache\Cache;
+use Cake\Queue\Attribute\JobAttributeReader;
 use Cake\Queue\Consumption\LimitAttemptsExtension;
 use Cake\Queue\TestSuite\QueueTrait;
 use Cake\TestSuite\TestCase;
+use Crustum\Queue\Contract\RetryDelayAwareInterface;
 use Crustum\Queue\Limiter\RateLimiter;
 use Crustum\Queue\Middleware\ThrottlesExceptions;
 use Crustum\Queue\MiddlewareRunner;
 use Crustum\Queue\Test\TestCase\Job\ExampleFailingJob;
 use Interop\Queue\Processor;
 use InvalidArgumentException;
+use LogicException;
 use RuntimeException;
+use Throwable;
 
 /**
  * ThrottlesExceptions Test Case
@@ -29,6 +33,8 @@ class ThrottlesExceptionsTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        ExampleFailingJob::$maxAttempts = 1;
+        JobAttributeReader::clearCache();
         Cache::setConfig('test_throttle', [
             'className' => 'Array',
             'prefix' => 'test_throttle_',
@@ -189,6 +195,181 @@ class ThrottlesExceptionsTest extends TestCase
             ExampleFailingJob::$maxAttempts,
             $message->getOriginalMessage()->getProperty(LimitAttemptsExtension::ATTEMPTS_PROPERTY),
         );
+    }
+
+    /**
+     * @param int $maxAttempts Failure budget
+     * @param int $decaySeconds Failure window
+     * @return \Crustum\Queue\Middleware\ThrottlesExceptions
+     */
+    protected function clearThrowingMiddleware(int $maxAttempts = 10, int $decaySeconds = 60): ThrottlesExceptions
+    {
+        $limiter = new class ('test_throttle') extends RateLimiter {
+            /**
+             * @param string $key Counter key
+             * @return void
+             * @throws \LogicException Always, simulating a cache failure at clear time
+             */
+            public function clear(string $key): void
+            {
+                throw new LogicException('clear down');
+            }
+        };
+        $middleware = new ThrottlesExceptions($maxAttempts, $decaySeconds, 'test_throttle');
+        $middleware->setLimiter($limiter);
+
+        return $middleware;
+    }
+
+    /**
+     * A failing success-path `clear()` is contained: the job
+     * result passes through unchanged, with no failure hit and
+     * no deferred copy, instead of the clear throwable being
+     * treated as a job failure.
+     *
+     * @return void
+     */
+    public function testSuccessClearFailureIsContainedAndKeepsResult(): void
+    {
+        $middleware = $this->clearThrowingMiddleware();
+        $limiter = new RateLimiter('test_throttle');
+
+        $result = MiddlewareRunner::run(
+            new ExampleFailingJob(),
+            $this->buildMiddlewareMessage(ExampleFailingJob::class, ['id' => 7]),
+            static fn(): string => Processor::ACK,
+            [$middleware],
+        );
+
+        $this->assertSame(Processor::ACK, $result);
+        $this->assertSame(0, $limiter->getAttempts(
+            'crustum-throttles-exceptions:' . md5(ExampleFailingJob::class),
+        ));
+        $this->assertSame([], $this->getQueuedJobsByClass(ExampleFailingJob::class));
+    }
+
+    /**
+     * The contained clear failure also cannot turn a successful
+     * job into a delete-fast reject when a delete predicate
+     * matches the clear throwable type.
+     *
+     * @return void
+     */
+    public function testSuccessClearFailureDoesNotRejectOnDeleteMatch(): void
+    {
+        $middleware = $this->clearThrowingMiddleware();
+        $middleware->addDeleteWhen(LogicException::class);
+
+        $result = MiddlewareRunner::run(
+            new ExampleFailingJob(),
+            $this->buildMiddlewareMessage(ExampleFailingJob::class, ['id' => 8]),
+            static fn(): string => Processor::ACK,
+            [$middleware],
+        );
+
+        $this->assertSame(Processor::ACK, $result);
+        $this->assertSame([], $this->getQueuedJobsByClass(ExampleFailingJob::class));
+    }
+
+    /**
+     * An exception-requested retry delay wins over the configured
+     * backoff, in seconds.
+     *
+     * @return void
+     */
+    public function testExceptionRetryDelayWinsOverBackoff(): void
+    {
+        $middleware = $this->middleware(10, 60);
+        $middleware->setBackoff(5);
+        $exception = new class ('provider limited') extends RuntimeException implements RetryDelayAwareInterface {
+            /**
+             * @return int
+             */
+            public function retryDelay(): int
+            {
+                return 45;
+            }
+        };
+
+        $result = MiddlewareRunner::run(
+            new ExampleFailingJob(),
+            $this->buildMiddlewareMessage(ExampleFailingJob::class, ['id' => 9]),
+            static function () use ($exception): string {
+                throw $exception;
+            },
+            [$middleware],
+        );
+
+        $this->assertSame(Processor::ACK, $result);
+        $this->assertJobQueuedWithDelay(ExampleFailingJob::class, 45);
+    }
+
+    /**
+     * A throwing when predicate cannot mask the job exception:
+     * the original throwable propagates instead.
+     *
+     * @return void
+     */
+    public function testThrowingWhenPredicateRethrowsOriginal(): void
+    {
+        $middleware = $this->middleware(10, 60);
+        $middleware->setWhen(
+            static fn(Throwable $throwable, RateLimiter $limiter): bool => throw new LogicException('when down'),
+        );
+        $limiter = new RateLimiter('test_throttle');
+
+        try {
+            MiddlewareRunner::run(
+                new ExampleFailingJob(),
+                $this->buildMiddlewareMessage(ExampleFailingJob::class, ['id' => 10]),
+                static function (): string {
+                    throw new RuntimeException('untracked boom');
+                },
+                [$middleware],
+            );
+            $this->fail('Expected RuntimeException.');
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('untracked boom', $runtimeException->getMessage());
+        }
+
+        $this->assertSame(0, $limiter->getAttempts(
+            'crustum-throttles-exceptions:' . md5(ExampleFailingJob::class),
+        ));
+        $this->assertSame([], $this->getQueuedJobsByClass(ExampleFailingJob::class));
+    }
+
+    /**
+     * A throwing backoff resolver cannot mask the job exception:
+     * the original throwable propagates after the failure hit.
+     *
+     * @return void
+     */
+    public function testThrowingBackoffRethrowsOriginal(): void
+    {
+        $middleware = $this->middleware(10, 60);
+        $middleware->setBackoff(
+            static fn(Throwable $throwable): int => throw new LogicException('backoff down'),
+        );
+        $limiter = new RateLimiter('test_throttle');
+
+        try {
+            MiddlewareRunner::run(
+                new ExampleFailingJob(),
+                $this->buildMiddlewareMessage(ExampleFailingJob::class, ['id' => 11]),
+                static function (): string {
+                    throw new RuntimeException('flaky boom');
+                },
+                [$middleware],
+            );
+            $this->fail('Expected RuntimeException.');
+        } catch (RuntimeException $runtimeException) {
+            $this->assertSame('flaky boom', $runtimeException->getMessage());
+        }
+
+        $this->assertSame(1, $limiter->getAttempts(
+            'crustum-throttles-exceptions:' . md5(ExampleFailingJob::class),
+        ));
+        $this->assertSame([], $this->getQueuedJobsByClass(ExampleFailingJob::class));
     }
 
     /**

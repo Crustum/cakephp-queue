@@ -51,10 +51,12 @@ class DispatchableTraitTest extends TestCase
 
         $this->assertArrayNotHasKey('tags', $data);
         $this->assertArrayNotHasKey('_uniqueId', $data);
+        $this->assertArrayNotHasKey('_dispatchedAt', $data);
         $this->assertSame(7, $data['id']);
 
         $this->assertContains(ExampleDispatchableJob::class, $seen['metadata']['tags'] ?? []);
         $this->assertNotSame('', $seen['metadata']['_uniqueId'] ?? '');
+        $this->assertNotEmpty($seen['metadata']['_dispatchedAt'] ?? null);
     }
 
     /**
@@ -99,5 +101,32 @@ class DispatchableTraitTest extends TestCase
         ExampleDispatchableJob::dispatchLater(['id' => 9], 30);
 
         $this->assertJobQueuedWithDelay(ExampleDispatchableJob::class, 30);
+    }
+
+    /**
+     * A `timeout` queue-config value travels in envelope metadata (the
+     * breaker reads it there), never inside the job data.
+     *
+     * @return void
+     */
+    public function testDispatchStampsTimeoutIntoMetadata(): void
+    {
+        $seen = [];
+        EventManager::instance()->on(
+            'Crustum/Queue.Job.pushed',
+            function ($event) use (&$seen): void {
+                $seen = (array)$event->getData('payload');
+            },
+        );
+
+        ExampleDispatchableJob::dispatch(['id' => 11], ['timeout' => 300]);
+
+        EventManager::instance()->off('Crustum/Queue.Job.pushed');
+
+        $this->assertSame(300, $seen['metadata']['timeout'] ?? null);
+
+        $jobs = $this->getQueuedJobsByClass(ExampleDispatchableJob::class);
+        $this->assertNotEmpty($jobs);
+        $this->assertArrayNotHasKey('timeout', $jobs[0]['data']);
     }
 }

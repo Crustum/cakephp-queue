@@ -29,7 +29,7 @@ class ExampleFailingJob implements JobInterface, DispatchableInterface, Middlewa
     public static array $executed = [];
 
     /**
-     * @var string|null `'throw'` throws, null succeeds
+     * @var string|null `'throw'` throws, `'reject'` rejects, null succeeds
      */
     public static ?string $behavior = null;
 
@@ -48,6 +48,10 @@ class ExampleFailingJob implements JobInterface, DispatchableInterface, Middlewa
 
         if (self::$behavior === 'throw') {
             throw new RuntimeException('job boom');
+        }
+
+        if (self::$behavior === 'reject') {
+            return Processor::REJECT;
         }
 
         return Processor::ACK;

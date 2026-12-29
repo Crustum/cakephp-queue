@@ -18,14 +18,14 @@ use InvalidArgumentException;
 /**
  * Rate Limited Middleware
  *
- * Named-limiter execution gate (port of `Illuminate\Queue\Middleware\RateLimited`,
- * Cake naming applied): over budget defers with delay, under budget hits every
- * limit and runs. Unregistered limiter names and `Unlimited` pass through.
+ * Named-limiter execution gate: over budget defers with delay, under
+ * budget hits every limit and runs. Unregistered limiter names and
+ * `Unlimited` pass through.
  *
  * No serialization pair (`__sleep`/`__wakeup`): jobs travel as
  * `[class, method]` plus args, middleware is built at consumption time, and
- * the limiter re-resolves from the cache config name. Deferral paths are
- * sync-unsafe (see `ReleasesJobsTrait`). A `dontRelease` drop maps to `ACK`
+ * the limiter re-resolves from the cache config name. Deferral paths
+ * throw in sync mode (see `ReleasesJobsTrait`). A `dontRelease` drop maps to `ACK`
  * (Cake has no separate delete signal at middleware level).
  */
 class RateLimited implements MiddlewareInterface
@@ -173,11 +173,14 @@ class RateLimited implements MiddlewareInterface
     }
 
     /**
+     * Build the length-prefixed counter key, so name/key splits such
+     * as `sendin`+`gemails` vs `sending`+`emails` cannot collide.
+     *
      * @param \Crustum\Queue\Limiter\Limit $limit Limit definition
      * @return string
      */
     protected function counterKey(Limit $limit): string
     {
-        return md5($this->limiterName . $limit->getKey());
+        return md5(strlen($this->limiterName) . ':' . $this->limiterName . $limit->getKey());
     }
 }

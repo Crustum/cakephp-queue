@@ -10,6 +10,7 @@ use Crustum\Queue\Job\DispatchableInterface;
 use Crustum\Queue\Job\DispatchableTrait;
 use Crustum\Queue\Middleware\Skip;
 use Interop\Queue\Processor;
+use RuntimeException;
 
 /**
  * Middleware-aware job for pipeline tests (plain JobInterface path).
@@ -29,6 +30,13 @@ class ExampleMiddlewareJob implements JobInterface, DispatchableInterface, Middl
     public static bool $skip = false;
 
     /**
+     * @var string|null `'throw'` throws, Processor::REJECT and
+     *  Processor::REQUEUE return the matching string, `'null'` returns
+     *  null, null succeeds with an ACK return
+     */
+    public static ?string $behavior = null;
+
+    /**
      * @param \Cake\Queue\Job\Message $message Queue message
      * @return string|null
      */
@@ -36,7 +44,16 @@ class ExampleMiddlewareJob implements JobInterface, DispatchableInterface, Middl
     {
         self::$executed[] = (array)$message->getArgument();
 
-        return Processor::ACK;
+        if (self::$behavior === 'throw') {
+            throw new RuntimeException('middleware job boom');
+        }
+
+        return match (self::$behavior) {
+            Processor::REJECT => Processor::REJECT,
+            Processor::REQUEUE => Processor::REQUEUE,
+            'null' => null,
+            default => Processor::ACK,
+        };
     }
 
     /**

@@ -86,11 +86,5 @@
         }
     },
     "minimum-stability": "dev",
-    "prefer-stable": true,
-    "repositories": [
-        {
-            "type": "vcs",
-            "url": "git@github.com:skie/cakephp-queue.git"
-        }
-    ]
+    "prefer-stable": true
 }

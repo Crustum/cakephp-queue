@@ -45,6 +45,18 @@ class RateLimitedTest extends TestCase
     }
 
     /**
+     * Expected counter key under the length-prefixed name join.
+     *
+     * @param string $name Limiter name
+     * @param string $key Limit key
+     * @return string
+     */
+    protected function expectedCounterKey(string $name, string $key): string
+    {
+        return md5(strlen($name) . ':' . $name . $key);
+    }
+
+    /**
      * @param \Crustum\Queue\Limiter\RateLimiter $limiter Limiter holding the named resolvers
      * @param string $name Limiter name
      * @return \Crustum\Queue\Middleware\RateLimited
@@ -131,7 +143,7 @@ class RateLimitedTest extends TestCase
 
         $this->assertSame(Processor::ACK, $result);
         $this->assertTrue($coreCalled);
-        $this->assertSame(1, $limiter->getAttempts(md5('sendingemails')));
+        $this->assertSame(1, $limiter->getAttempts($this->expectedCounterKey('sending', 'emails')));
     }
 
     /**
@@ -141,7 +153,7 @@ class RateLimitedTest extends TestCase
     {
         $limiter = new RateLimiter('test_ratelimit');
         $limiter->setLimiter('sending', static fn(): Limit => Limit::perMinute(1)->setKey('emails'));
-        $limiter->hit(md5('sendingemails'), 60);
+        $limiter->hit($this->expectedCounterKey('sending', 'emails'), 60);
 
         $message = $this->buildMiddlewareMessage(ExampleMiddlewareJob::class, ['id' => 4]);
         $coreCalled = false;
@@ -171,7 +183,7 @@ class RateLimitedTest extends TestCase
     {
         $limiter = new RateLimiter('test_ratelimit');
         $limiter->setLimiter('sending', static fn(): Limit => Limit::perMinute(1)->setKey('emails'));
-        $limiter->hit(md5('sendingemails'), 60);
+        $limiter->hit($this->expectedCounterKey('sending', 'emails'), 60);
 
         $middleware = $this->middleware($limiter)->disableRelease();
         $message = $this->buildMiddlewareMessage(ExampleMiddlewareJob::class, ['id' => 5]);
@@ -200,7 +212,7 @@ class RateLimitedTest extends TestCase
     {
         $limiter = new RateLimiter('test_ratelimit');
         $limiter->setLimiter('sending', static fn(): Limit => Limit::perMinute(1)->setKey('emails'));
-        $limiter->hit(md5('sendingemails'), 60);
+        $limiter->hit($this->expectedCounterKey('sending', 'emails'), 60);
 
         $message = $this->buildMiddlewareMessage(ExampleMiddlewareJob::class, ['id' => 6], true);
 
@@ -213,5 +225,45 @@ class RateLimitedTest extends TestCase
             static fn(): string => Processor::ACK,
             [$this->middleware($limiter)],
         );
+    }
+
+    /**
+     * The length-prefixed counter key separates the collision pair
+     * `sendin` + `gemails` from `sending` + `emails` into distinct
+     * counters.
+     *
+     * @return void
+     */
+    public function testCounterKeyCollisionPairGetsDistinctCounters(): void
+    {
+        $limiter = new RateLimiter('test_ratelimit');
+        $limiter->setLimiter(
+            'sendin',
+            static fn(): Limit => Limit::perMinute(5)->setKey('gemails'),
+        );
+        $limiter->setLimiter(
+            'sending',
+            static fn(): Limit => Limit::perMinute(5)->setKey('emails'),
+        );
+        $core = static fn(): string => Processor::ACK;
+
+        MiddlewareRunner::run(
+            new ExampleMiddlewareJob(),
+            $this->buildMiddlewareMessage(ExampleMiddlewareJob::class, ['id' => 7]),
+            $core,
+            [$this->middleware($limiter, 'sendin')],
+        );
+        MiddlewareRunner::run(
+            new ExampleMiddlewareJob(),
+            $this->buildMiddlewareMessage(ExampleMiddlewareJob::class, ['id' => 8]),
+            $core,
+            [$this->middleware($limiter, 'sending')],
+        );
+
+        $firstKey = $this->expectedCounterKey('sendin', 'gemails');
+        $secondKey = $this->expectedCounterKey('sending', 'emails');
+        $this->assertNotSame($firstKey, $secondKey);
+        $this->assertSame(1, $limiter->getAttempts($firstKey));
+        $this->assertSame(1, $limiter->getAttempts($secondKey));
     }
 }

@@ -45,6 +45,8 @@ require ROOT . '/vendor/autoload.php';
 use Cake\Cache\Cache;
 use Cake\Core\Configure;
 use Cake\Core\Plugin;
+use Cake\Lock\Engine\RedisLockEngine;
+use Cake\Lock\Lock;
 use Cake\Queue\QueueManager;
 use Cake\Queue\QueuePlugin as CakeQueuePlugin;
 use Crustum\Queue\QueuePlugin;
@@ -80,6 +82,41 @@ Cache::setConfig([
     ],
 ]);
 
+$redisDsn = env('CRUSTUM_QUEUE_TEST_REDIS_DSN');
+if (is_string($redisDsn) && $redisDsn !== '' && extension_loaded('redis')) {
+    $redisParts = parse_url($redisDsn) ?: [];
+    $redisHost = $redisParts['host'] ?? '127.0.0.1';
+    $redisPort = (int)($redisParts['port'] ?? 6379);
+    $redisDatabase = isset($redisParts['path']) ? (int)trim($redisParts['path'], '/') : 15;
+
+    $redisReachable = false;
+    try {
+        $redisProbe = new Redis();
+        $redisReachable = $redisProbe->connect($redisHost, $redisPort, 1.0) && $redisProbe->ping() !== false;
+        $redisProbe->close();
+    } catch (Throwable) {
+        $redisReachable = false;
+    }
+
+    if ($redisReachable) {
+        Cache::setConfig('test_redis', [
+            'className' => 'Redis',
+            'server' => $redisHost,
+            'port' => $redisPort,
+            'database' => $redisDatabase,
+            'prefix' => 'crustum_queue_test_',
+        ]);
+        Lock::setConfig('test_redis_lock', [
+            'className' => RedisLockEngine::class,
+            'host' => $redisHost,
+            'port' => $redisPort,
+            'database' => $redisDatabase,
+            'prefix' => 'crustum_queue_test_lock_',
+            'timeout' => 2.5,
+        ]);
+    }
+}
+
 Configure::write('Queue', [
     'default' => [
         'url' => 'null:',
@@ -95,6 +132,10 @@ Configure::write('CrustumQueue', [
     'sync' => false,
     'syncOnly' => [],
 ]);
+
+if (in_array('test_redis', Cache::configured(), true)) {
+    Configure::write('CrustumQueue.TestRedisDsn', $redisDsn);
+}
 
 foreach (Configure::read('Queue') as $name => $config) {
     if (!in_array($name, QueueManager::configured(), true)) {

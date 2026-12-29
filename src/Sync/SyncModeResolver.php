@@ -9,15 +9,18 @@ use Crustum\Queue\Job\SyncSuppressibleInterface;
 /**
  * Resolves whether a dispatch should run in-process (sync) or enqueue.
  *
- * Order: job suppress, then global Configure, then the optional syncOnly
- * allow-list, then sync when eligible.
+ * Order: delay, then global Configure, then job suppress, then the
+ * optional syncOnly allow-list, then sync when eligible. The global check
+ * runs before the job suppress hook, so a throwing `suppressSync()` cannot
+ * break async dispatch when sync was toggled off at runtime.
  *
  * Delayed jobs (dispatchLater / delay) always stay async.
- * SyncDispatchListener is only registered when global sync is on.
  */
 class SyncModeResolver
 {
     /**
+     * Resolve whether a dispatch should run in-process (sync) or enqueue.
+     *
      * @param class-string $jobClass Job class
      * @param array<string, mixed> $data Job payload
      * @param array<string, mixed> $config Queue / dispatch configuration
@@ -29,6 +32,10 @@ class SyncModeResolver
             return self::result(false, 'delay');
         }
 
+        if (!self::isGlobalSyncEnabled()) {
+            return self::result(false, 'global_off');
+        }
+
         if (
             is_a($jobClass, SyncSuppressibleInterface::class, true)
             && $jobClass::suppressSync($data)
@@ -36,12 +43,8 @@ class SyncModeResolver
             return self::result(false, 'suppress');
         }
 
-        if (!self::isGlobalSyncEnabled()) {
-            return self::result(false, 'global_off');
-        }
-
         $allowList = self::syncOnly();
-        if ($allowList !== [] && !in_array($jobClass, $allowList, true)) {
+        if ($allowList !== [] && !in_array(ltrim($jobClass, '\\'), $allowList, true)) {
             return self::result(false, 'allow_list_miss', true);
         }
 
@@ -49,6 +52,8 @@ class SyncModeResolver
     }
 
     /**
+     * Whether global sync is enabled.
+     *
      * @return bool
      */
     public static function isGlobalSyncEnabled(): bool
@@ -59,19 +64,29 @@ class SyncModeResolver
     }
 
     /**
+     * A single non-empty string is a one-entry list; entries are
+     * matched with leading `\` trimmed. Other non-array values mean
+     * no restriction.
+     *
      * @return list<string>
      */
     public static function syncOnly(): array
     {
         $list = Configure::read('CrustumQueue.syncOnly', []);
+        if (is_string($list)) {
+            $list = $list === '' ? [] : [$list];
+        }
         if (!is_array($list)) {
             return [];
         }
 
         $classes = [];
         foreach ($list as $class) {
-            if (is_string($class) && $class !== '') {
-                $classes[] = $class;
+            if (is_string($class)) {
+                $normalized = ltrim($class, '\\');
+                if ($normalized !== '') {
+                    $classes[] = $normalized;
+                }
             }
         }
 
@@ -79,6 +94,10 @@ class SyncModeResolver
     }
 
     /**
+     * Non-`int` and positive `int` delays stay async here, so
+     * downstream validation rejects a mistyped value. A negative
+     * `int` stays sync-eligible.
+     *
      * @param array<string, mixed> $config Dispatch config
      * @return bool
      */
@@ -88,10 +107,16 @@ class SyncModeResolver
             return false;
         }
 
-        return (int)$config['delay'] > 0;
+        if (!is_int($config['delay'])) {
+            return true;
+        }
+
+        return $config['delay'] > 0;
     }
 
     /**
+     * Build a resolution result row.
+     *
      * @param bool $sync Whether sync
      * @param string $reason Reason code
      * @param bool $allowList Whether allow-list was consulted

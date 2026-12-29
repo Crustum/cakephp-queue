@@ -11,12 +11,11 @@ use Interop\Queue\Processor;
 /**
  * Skip Middleware
  *
- * Guard port of Laravel `Illuminate\Queue\Middleware\Skip`: when the
- * condition matches, the job is skipped without calling `$next` and the
- * pipeline returns `ACK` (success-with-no-side-effects).
+ * Guard: when the condition matches, the job is skipped without calling
+ * `$next` and the pipeline returns `ACK` (success-with-no-side-effects).
  *
- * Sync-safe: skip returns `ACK`, so `SyncJobRunner::assertSuccessful()`
- * sees success on both paths.
+ * Skip returns `ACK`, so `SyncJobRunner::assertSuccessful()` sees
+ * success on both paths.
  */
 class Skip implements MiddlewareInterface
 {

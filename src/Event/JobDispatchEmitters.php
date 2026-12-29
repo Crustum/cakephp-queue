@@ -3,7 +3,8 @@ declare(strict_types=1);
 
 namespace Crustum\Queue\Event;
 
-use Crustum\Queue\Sync\SyncDispatchHandledException;
+use Cake\Event\EventInterface;
+use Throwable;
 
 /**
  * Registry for job-dispatch emission.
@@ -45,37 +46,49 @@ class JobDispatchEmitters
     /**
      * Emit pending: plugin events first, then optional host emitter.
      *
-     * SyncDispatchHandledException from the plugin event is rethrown after the
-     * host emitter so Monitor/Speculum pending hooks still run.
+     * Returns the dispatched event for the caller to act on. A
+     * throwable from the plugin pending dispatch is held while the
+     * host emitter runs, then the first throwable is rethrown.
      *
      * @param class-string $jobClass Job class
      * @param array<string, mixed> $data Job data
      * @param array<string, mixed> $config Queue configuration
-     * @return void
-     * @throws \Crustum\Queue\Sync\SyncDispatchHandledException
+     * @return \Cake\Event\EventInterface|null The dispatched pending event, or null when no event was returned
      */
-    public static function emitPending(string $jobClass, array $data, array $config): void
+    public static function emitPending(string $jobClass, array $data, array $config): ?EventInterface
     {
-        $syncException = null;
+        $event = null;
+        $throwable = null;
         try {
-            self::default()->emitPending($jobClass, $data, $config);
-        } catch (SyncDispatchHandledException $syncDispatchHandledException) {
-            $syncException = $syncDispatchHandledException;
+            $default = self::default();
+            $event = $default instanceof DefaultJobDispatchEmitter
+                ? $default->emitPendingEvent($jobClass, $data, $config)
+                : null;
+            if (!$event instanceof EventInterface) {
+                $default->emitPending($jobClass, $data, $config);
+            }
+        } catch (Throwable $caught) {
+            $throwable = $caught;
         }
 
         try {
             self::$extra?->emitPending($jobClass, $data, $config);
-        } catch (SyncDispatchHandledException $syncDispatchHandledException) {
-            $syncException ??= $syncDispatchHandledException;
+        } catch (Throwable $caught) {
+            $throwable ??= $caught;
         }
 
-        if ($syncException instanceof SyncDispatchHandledException) {
-            throw $syncException;
+        if ($throwable instanceof Throwable) {
+            throw $throwable;
         }
+
+        return $event;
     }
 
     /**
      * Emit pushed: plugin events first, then optional host emitter.
+     *
+     * A throwable from the plugin pushed dispatch is held while the
+     * host emitter runs, then the first throwable is rethrown.
      *
      * @param class-string $jobClass Job class
      * @param array<string, mixed> $data Job data
@@ -84,8 +97,22 @@ class JobDispatchEmitters
      */
     public static function emitPushed(string $jobClass, array $data, array $config): void
     {
-        self::default()->emitPushed($jobClass, $data, $config);
-        self::$extra?->emitPushed($jobClass, $data, $config);
+        $throwable = null;
+        try {
+            self::default()->emitPushed($jobClass, $data, $config);
+        } catch (Throwable $caught) {
+            $throwable = $caught;
+        }
+
+        try {
+            self::$extra?->emitPushed($jobClass, $data, $config);
+        } catch (Throwable $caught) {
+            $throwable ??= $caught;
+        }
+
+        if ($throwable instanceof Throwable) {
+            throw $throwable;
+        }
     }
 
     /**
@@ -95,7 +122,7 @@ class JobDispatchEmitters
      */
     public static function get(): JobDispatchEmitterInterface
     {
-        return self::default();
+        return self::$default ??= new DefaultJobDispatchEmitter();
     }
 
     /**
